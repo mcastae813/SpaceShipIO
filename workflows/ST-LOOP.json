@@ -1,0 +1,148 @@
+{
+ "name": "ST-LOOP (earner)",
+ "nodes": [
+  {
+   "id": "hook",
+   "name": "Webhook Trigger",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "st-loop",
+    "responseMode": "lastNode"
+   },
+   "webhookId": "fa5c2942-4ac8-4423-b56c-2b037a70520d"
+  },
+  {
+   "id": "cron",
+   "name": "Every 30s",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    200
+   ],
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "seconds",
+       "secondsInterval": 30
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "read",
+   "name": "Load Fleet",
+   "type": "n8n-nodes-base.postgres",
+   "typeVersion": 2.6,
+   "position": [
+    260,
+    100
+   ],
+   "parameters": {
+    "operation": "executeQuery",
+    "query": "select a.callsign, a.token, a.system,\n  (select coalesce(json_agg(json_build_object('symbol',s.symbol,'role',s.role)),'[]'::json) from st.ships s where s.callsign=a.callsign) as ships,\n  (select coalesce(json_agg(json_build_object('good',good,'waypoint',waypoint)),'[]'::json) from st.markets where trade_type='IMPORT') as sell_markets\nfrom st.agents a where a.enabled=true and a.token is not null and a.needs_register=false",
+    "options": {}
+   },
+   "credentials": {
+    "postgres": {
+     "id": "spaceshipdb01",
+     "name": "SpaceShip Supabase DB"
+    }
+   }
+  },
+  {
+   "id": "engine",
+   "name": "Fleet Engine",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    520,
+    100
+   ],
+   "parameters": {
+    "jsCode": "const SELL_AT = 40; // sell threshold (test value; raise to 40 for production)\nconst esc = s => String(s).replace(/'/g,\"''\");\nconst code = e => (e.response&&e.response.body&&e.response.body.error)?e.response.body.error.code:null;\nconst api = async (m,p,t,b)=>{ const o={method:m,url:'https://api.spacetraders.io/v2'+p,headers:{Authorization:'Bearer '+t},json:true}; if(b)o.body=b; return await this.helpers.httpRequest(o); };\nfunction updShip(sym,sh,act){ const n=sh.nav,c=sh.cargo,f=sh.fuel; const cd=(sh.cooldown&&sh.cooldown.expiration)?`'${esc(sh.cooldown.expiration)}'`:'null'; return `update st.ships set nav_status='${esc(n.status)}',waypoint='${esc(n.waypointSymbol)}',system='${esc(n.systemSymbol)}',fuel=${f.current},fuel_capacity=${f.capacity},cargo_units=${c.units},cargo_capacity=${c.capacity},cooldown_until=${cd},last_action='${esc(act)}',updated_at=now() where symbol='${esc(sym)}';`; }\nconst rows=$input.all().map(i=>i.json); const sqls=[], log=[];\nfor (const ag of rows){\n  const T=ag.token; let ships=ag.ships||[]; if(typeof ships==='string')ships=JSON.parse(ships);\n  let sm=ag.sell_markets||[]; if(typeof sm==='string')sm=JSON.parse(sm); const g2m={}; for(const r of sm) if(!g2m[r.good]) g2m[r.good]=r.waypoint;\n  let mineWp=null;\n  try{ const wps=(await api('GET','/systems/'+ag.system+'/waypoints?limit=20&type=ENGINEERED_ASTEROID',T)).data; if(wps&&wps.length)mineWp=wps[0].symbol; }catch(e){}\n  if(!mineWp){ log.push({ag:ag.callsign,note:'no asteroid'}); continue; }\n  if(Object.keys(g2m).length===0){ try{ const mkts=(await api('GET','/systems/'+ag.system+'/waypoints?limit=20&traits=MARKETPLACE',T)).data; for(const w of mkts){ try{ const mk=(await api('GET','/systems/'+ag.system+'/waypoints/'+w.symbol+'/market',T)).data; for(const g of (mk.imports||[])){ if(!g2m[g.symbol]){ g2m[g.symbol]=w.symbol; sqls.push(`insert into st.markets(waypoint,good,trade_type,updated_at) values('${esc(w.symbol)}','${esc(g.symbol)}','IMPORT',now()) on conflict(waypoint,good) do update set trade_type='IMPORT',updated_at=now();`);} } }catch(e){} } }catch(e){} }\n  for(const s of ships){\n    try{\n      const ship=(await api('GET','/my/ships/'+s.symbol,T)).data;\n      if(!(ship.mounts||[]).some(m=>/MINING_LASER/.test(m.symbol))){ sqls.push(updShip(s.symbol,ship,'skip_no_laser')); continue; }\n      const nav=ship.nav,cargo=ship.cargo; const cd=(ship.cooldown&&ship.cooldown.expiration)?new Date(ship.cooldown.expiration):null; const now=new Date(); let act='idle';\n      const full = cargo.units>=Math.min(cargo.capacity,SELL_AT);\n      if(nav.status==='IN_TRANSIT'){ act='transit->'+nav.route.destination.symbol; }\n      else if(full){\n        const tally={}; for(const it of cargo.inventory){ const w=g2m[it.symbol]; if(w)tally[w]=(tally[w]||0)+it.units; }\n        const target=Object.keys(tally).sort((a,b)=>tally[b]-tally[a])[0];\n        if(!target){ if(nav.status==='DOCKED')await api('POST','/my/ships/'+s.symbol+'/orbit',T); const j=cargo.inventory[0]; if(j){ try{await api('POST','/my/ships/'+s.symbol+'/jettison',T,{symbol:j.symbol,units:j.units});}catch(e){} act='jettison '+j.symbol; } }\n        else if(nav.waypointSymbol!==target){ if(nav.status==='DOCKED'){ try{await api('POST','/my/ships/'+s.symbol+'/refuel',T);}catch(e){} await api('POST','/my/ships/'+s.symbol+'/orbit',T);} try{ await api('POST','/my/ships/'+s.symbol+'/navigate',T,{waypointSymbol:target}); act='haul->'+target; }catch(e){ act='haulfail:'+code(e); } }\n        else { if(nav.status!=='DOCKED')await api('POST','/my/ships/'+s.symbol+'/dock',T); const mk=(await api('GET','/systems/'+ag.system+'/waypoints/'+target+'/market',T)).data; const buys=new Set((mk.imports||[]).map(g=>g.symbol).concat((mk.exchange||[]).map(g=>g.symbol))); let earned=0,su=0; for(const it of cargo.inventory){ if(buys.has(it.symbol)){ try{ const r=await api('POST','/my/ships/'+s.symbol+'/sell',T,{symbol:it.symbol,units:it.units}); earned+=r.data.transaction.totalPrice; su+=it.units; }catch(e){} } } try{await api('POST','/my/ships/'+s.symbol+'/refuel',T);}catch(e){} await api('POST','/my/ships/'+s.symbol+'/orbit',T); act='sold '+su+'u +'+earned+'c @'+target; }\n      }\n      else if(nav.waypointSymbol!==mineWp){ if(nav.status==='DOCKED'){ try{await api('POST','/my/ships/'+s.symbol+'/refuel',T);}catch(e){} await api('POST','/my/ships/'+s.symbol+'/orbit',T);} try{ await api('POST','/my/ships/'+s.symbol+'/navigate',T,{waypointSymbol:mineWp}); act='go->'+mineWp; }catch(e){ act='navfail:'+code(e); } }\n      else if(!cd||cd<=now){ if(nav.status==='DOCKED')await api('POST','/my/ships/'+s.symbol+'/orbit',T); try{ const r=await api('POST','/my/ships/'+s.symbol+'/extract',T); const y=r.data.extraction.yield; act='mine '+y.units+' '+y.symbol; }catch(e){ act='mine_wait:'+code(e); } }\n      else act='cooldown';\n      const s2=(await api('GET','/my/ships/'+s.symbol,T)).data; sqls.push(updShip(s.symbol,s2,act)); log.push({ship:s.symbol,act});\n    }catch(e){ const c=code(e); if([4102,4103,4105,4109,4111,4113].includes(c)) sqls.push(`update st.agents set needs_register=true,updated_at=now() where callsign='${esc(ag.callsign)}';`); log.push({ship:s.symbol,err:String(e.message).slice(0,120),c}); }\n  }\n  try{ const a=(await api('GET','/my/agent',T)).data; sqls.push(`update st.agents set credits=${a.credits},updated_at=now() where callsign='${esc(ag.callsign)}';`); }catch(e){}\n}\nreturn [{json:{ticks:log, sql:sqls.length?sqls.join('\\n'):'select 1;'}}];"
+   }
+  },
+  {
+   "id": "write",
+   "name": "Persist",
+   "type": "n8n-nodes-base.postgres",
+   "typeVersion": 2.6,
+   "position": [
+    780,
+    100
+   ],
+   "parameters": {
+    "operation": "executeQuery",
+    "query": "={{ $json.sql }}",
+    "options": {}
+   },
+   "credentials": {
+    "postgres": {
+     "id": "spaceshipdb01",
+     "name": "SpaceShip Supabase DB"
+    }
+   }
+  }
+ ],
+ "connections": {
+  "Webhook Trigger": {
+   "main": [
+    [
+     {
+      "node": "Load Fleet",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Every 30s": {
+   "main": [
+    [
+     {
+      "node": "Load Fleet",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Load Fleet": {
+   "main": [
+    [
+     {
+      "node": "Fleet Engine",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Fleet Engine": {
+   "main": [
+    [
+     {
+      "node": "Persist",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "timezone": "UTC",
+  "saveDataErrorExecution": "all",
+  "saveDataSuccessExecution": "all"
+ }
+}

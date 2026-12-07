@@ -1,0 +1,170 @@
+{
+ "name": "ST-BOOT (register agents)",
+ "nodes": [
+  {
+   "id": "manual",
+   "name": "Run Manually",
+   "type": "n8n-nodes-base.manualTrigger",
+   "typeVersion": 1,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {}
+  },
+  {
+   "id": "cron",
+   "name": "Sun 13:05 UTC",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    200
+   ],
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "cronExpression",
+       "expression": "5 13 * * 0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "read",
+   "name": "Load Account+Agents",
+   "type": "n8n-nodes-base.postgres",
+   "typeVersion": 2.6,
+   "position": [
+    260,
+    100
+   ],
+   "parameters": {
+    "operation": "executeQuery",
+    "query": "select\n  (select value from st.secrets where key='account_token') as account_token,\n  (select coalesce(json_agg(json_build_object('callsign',callsign,'faction',faction,'reset_date',reset_date,'needs_register',needs_register,'token',token)),'[]'::json)\n   from st.agents where enabled=true) as agents",
+    "options": {}
+   },
+   "credentials": {
+    "postgres": {
+     "id": "spaceshipdb01",
+     "name": "SpaceShip Supabase DB"
+    }
+   }
+  },
+  {
+   "id": "reg",
+   "name": "Register Agents",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    520,
+    100
+   ],
+   "parameters": {
+    "jsCode": "const item = $input.first().json;\nconst accountToken = item.account_token;\nlet agents = item.agents || [];\nif (typeof agents === 'string') agents = JSON.parse(agents);\n\nconst status = await this.helpers.httpRequest({ method:'GET', url:'https://api.spacetraders.io/v2/', json:true });\nconst resetDate = status.resetDate;\nconst esc = s => String(s).replace(/'/g, \"''\");\nconst sqls = [];\nconst results = [];\n\nfor (const a of agents) {\n  const needs = a.needs_register || !a.token || a.reset_date !== resetDate;\n  if (!needs) { results.push({callsign:a.callsign, status:'current'}); continue; }\n  try {\n    const reg = await this.helpers.httpRequest({\n      method:'POST', url:'https://api.spacetraders.io/v2/register',\n      headers:{ Authorization:'Bearer '+accountToken },\n      body:{ symbol:a.callsign, faction:a.faction||'COSMIC' }, json:true\n    });\n    const d = reg.data; const token = d.token; const ag = d.agent;\n    const hq = ag.headquarters; const system = hq.split('-').slice(0,2).join('-');\n    sqls.push(`insert into st.agents(callsign,token,faction,headquarters,system,reset_date,needs_register,credits,ship_count,updated_at) values('${esc(a.callsign)}','${esc(token)}','${esc(a.faction||'COSMIC')}','${esc(hq)}','${esc(system)}','${esc(resetDate)}',false,${ag.credits||0},${(d.ships||[]).length||1},now()) on conflict(callsign) do update set token=excluded.token,headquarters=excluded.headquarters,system=excluded.system,reset_date=excluded.reset_date,needs_register=false,credits=excluded.credits,ship_count=excluded.ship_count,updated_at=now();`);\n    for (const s of (d.ships||[])) {\n      sqls.push(`insert into st.ships(symbol,callsign,role,nav_status,waypoint,system,fuel,fuel_capacity,cargo_units,cargo_capacity,mission_state,updated_at) values('${esc(s.symbol)}','${esc(a.callsign)}','${esc(s.registration.role)}','${esc(s.nav.status)}','${esc(s.nav.waypointSymbol)}','${esc(s.nav.systemSymbol)}',${s.fuel.current},${s.fuel.capacity},${s.cargo.units},${s.cargo.capacity},'IDLE',now()) on conflict(symbol) do update set callsign=excluded.callsign,role=excluded.role,nav_status=excluded.nav_status,waypoint=excluded.waypoint,system=excluded.system,fuel=excluded.fuel,fuel_capacity=excluded.fuel_capacity,cargo_units=excluded.cargo_units,cargo_capacity=excluded.cargo_capacity,updated_at=now();`);\n    }\n    results.push({callsign:a.callsign, status:'registered', ships:(d.ships||[]).length, hq});\n  } catch (e) {\n    const body = e.response && e.response.body ? e.response.body : null;\n    const msg = body ? (typeof body==='string'?body:JSON.stringify(body)) : e.message;\n    sqls.push(`update st.agents set needs_register=true, updated_at=now() where callsign='${esc(a.callsign)}';`);\n    results.push({callsign:a.callsign, status:'error', error:String(msg).slice(0,300)});\n  }\n}\nsqls.push(`insert into st.meta(key,value,updated_at) values('reset_date','${esc(resetDate)}',now()) on conflict(key) do update set value=excluded.value, updated_at=now();`);\nsqls.push(`insert into st.meta(key,value,updated_at) values('last_boot_at', now()::text, now()) on conflict(key) do update set value=excluded.value, updated_at=now();`);\nreturn [{ json: { resetDate, results, sql: sqls.join('\\n') } }];"
+   }
+  },
+  {
+   "id": "write",
+   "name": "Persist",
+   "type": "n8n-nodes-base.postgres",
+   "typeVersion": 2.6,
+   "position": [
+    780,
+    100
+   ],
+   "parameters": {
+    "operation": "executeQuery",
+    "query": "={{ $json.sql }}",
+    "options": {}
+   },
+   "credentials": {
+    "postgres": {
+     "id": "spaceshipdb01",
+     "name": "SpaceShip Supabase DB"
+    }
+   }
+  },
+  {
+   "id": "hook",
+   "name": "Webhook Trigger",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    400
+   ],
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "st-boot",
+    "responseMode": "lastNode"
+   },
+   "webhookId": "b3e07fb2-0e96-44d4-b566-1260b9667c29"
+  }
+ ],
+ "connections": {
+  "Run Manually": {
+   "main": [
+    [
+     {
+      "node": "Load Account+Agents",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Sun 13:05 UTC": {
+   "main": [
+    [
+     {
+      "node": "Load Account+Agents",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Load Account+Agents": {
+   "main": [
+    [
+     {
+      "node": "Register Agents",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Register Agents": {
+   "main": [
+    [
+     {
+      "node": "Persist",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Webhook Trigger": {
+   "main": [
+    [
+     {
+      "node": "Load Account+Agents",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "timezone": "UTC",
+  "saveDataErrorExecution": "all",
+  "saveDataSuccessExecution": "all"
+ }
+}
