@@ -10,20 +10,29 @@ Issues fixed:
 """
 
 import json
-import subprocess
 import os
 import sys
+import urllib.error
+import urllib.request
 
 N8N = os.environ.get("N8N_BASE_URL", "http://localhost:5678")
 KEY = os.environ.get("N8N_API_KEY", "")
 
 def api(method, path, body=None):
-    cmd = ["curl", "-sS", "-X", method, f"{N8N}/api/v1{path}",
-           "-H", f"X-N8N-API-KEY: {KEY}", "-H", "Content-Type: application/json"]
-    if body:
-        cmd += ["-d", json.dumps(body)]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    return json.loads(result.stdout)
+    """Call the n8n public API in-process (no curl subprocess, so the API key
+    never appears on a command line / in `ps`)."""
+    if not N8N.startswith(("http://", "https://")):
+        raise SystemExit(f"N8N_BASE_URL must be an http(s) URL, got {N8N!r}")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        f"{N8N.rstrip('/')}/api/v1{path}", data=data, method=method,
+        headers={"X-N8N-API-KEY": KEY, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected  (scheme checked above)
+            raw = resp.read()
+    except urllib.error.HTTPError as e:  # n8n returns a JSON error body; keep curl's behaviour
+        raw = e.read()
+    return json.loads(raw.decode("utf-8") or "{}")
 
 
 def fix_mission_control(js, agent_name):
@@ -137,18 +146,8 @@ def fix_mission_control(js, agent_name):
 
 
 def main():
-    # First, get the API key
-    global KEY
-    if not KEY:
-        # Try to find it from n8n config
-        try:
-            with open('/home/mcastae813/n8n/data/.n8n/config') as f:
-                cfg = json.load(f)
-            # The API key might be in the config
-            print("No N8N_API_KEY set, trying to find it...")
-        except:
-            pass
-    
+    # The n8n public API key is not stored in the n8n config file; it must be
+    # provided via the environment.
     if not KEY:
         print("ERROR: N8N_API_KEY not set. Set it as environment variable.")
         sys.exit(1)
@@ -159,6 +158,8 @@ def main():
         print(f"API Error: {r['message']}")
         sys.exit(1)
     
+    if isinstance(r, dict):  # n8n API v1 wraps lists as {"data": [...], "nextCursor": ...}
+        r = r.get("data", [])
     st07_workflows = [wf for wf in r if wf.get('active') and 'ST-07' in wf.get('name', '') and 'HERMES-' in wf.get('name', '')]
     
     if not st07_workflows:
