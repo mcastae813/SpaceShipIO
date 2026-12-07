@@ -19,3 +19,11 @@ Thumbs.db
 # n8n runtime data
 backups/
 *.bak
+
+# Local secrets / one-off token files
+tokens.txt
+.token_*
+
+# Local runtime + generated output
+*.sqlite
+graphify-out/
