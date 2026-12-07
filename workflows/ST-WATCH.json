@@ -1,0 +1,114 @@
+{
+ "name": "ST-WATCH (reset detector)",
+ "nodes": [
+  {
+   "id": "cron",
+   "name": "Every 5 min",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "minutes",
+       "minutesInterval": 5
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "read",
+   "name": "Load Meta",
+   "type": "n8n-nodes-base.postgres",
+   "typeVersion": 2.6,
+   "position": [
+    260,
+    0
+   ],
+   "parameters": {
+    "operation": "executeQuery",
+    "query": "select (select value from st.meta where key='reset_date') as reset_date,\n       (select count(*) from st.agents where enabled=true and needs_register=true) as needs_count",
+    "options": {}
+   },
+   "credentials": {
+    "postgres": {
+     "id": "spaceshipdb01",
+     "name": "SpaceShip Supabase DB"
+    }
+   }
+  },
+  {
+   "id": "watch",
+   "name": "Detect + Trigger Boot",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    520,
+    0
+   ],
+   "parameters": {
+    "jsCode": "const it = $input.first().json;\nconst stored = it.reset_date;\nconst needs = Number(it.needs_count||0);\nconst status = await this.helpers.httpRequest({ method:'GET', url:'https://api.spacetraders.io/v2/', json:true });\nconst current = status.resetDate;\nlet triggered=false, reason='ok';\nif (current !== stored){ reason='RESET '+stored+' -> '+current; triggered=true; }\nelse if (needs>0){ reason=needs+' agent(s) need register'; triggered=true; }\nif (triggered){\n  try { await this.helpers.httpRequest({ method:'POST', url:'http://localhost:5678/webhook/st-boot', body:{ via:'ST-WATCH', reason }, json:true }); }\n  catch(e){ reason += ' | boot-call-failed:'+e.message; }\n}\nreturn [{ json: { current, stored, needs, triggered, reason } }];"
+   }
+  },
+  {
+   "id": "hook",
+   "name": "Webhook Trigger",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    200
+   ],
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "st-watch",
+    "responseMode": "lastNode"
+   },
+   "webhookId": "a92e5af8-3741-4cef-b72c-887d94a7f84f"
+  }
+ ],
+ "connections": {
+  "Every 5 min": {
+   "main": [
+    [
+     {
+      "node": "Load Meta",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Load Meta": {
+   "main": [
+    [
+     {
+      "node": "Detect + Trigger Boot",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Webhook Trigger": {
+   "main": [
+    [
+     {
+      "node": "Load Meta",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "timezone": "UTC"
+ }
+}

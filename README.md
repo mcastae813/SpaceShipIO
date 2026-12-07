@@ -1,96 +1,41 @@
 # SpaceShipIO
 
-Automated game-loop for [SpaceTraders.io](https://spacetraders.io) v2, running on n8n.
-Agent callsign: **HERMES-FLEET2** · Faction: COSMIC · HQ: X1-UX96-A1
+Automated, **reset-resilient** game loop for [SpaceTraders.io](https://spacetraders.io) v2, running on **n8n + Supabase**.
 
-## What it does
+> Rebuilt 2026-06-28. The old design (54 forked workflows, hand-pasted per-reset tokens, hardcoded waypoints) earned ₡0 because the game **resets weekly (Sun 13:00 UTC)** and the loop ran on dead tokens. This version re-registers itself automatically after every reset and is data-driven — no hardcoded tokens or waypoints.
 
-Nine n8n workflows run continuously on a schedule, driving the agent through the full SpaceTraders loop — mining, contracts, trading intelligence, fleet maintenance, and multi-ship hauler orchestration — with Telegram notifications at every key event.
+## How it works
 
-| Workflow | Schedule | Purpose |
-|----------|----------|---------|
-| ST-00 Error Handler | On error | Telegram alert + Hermes Kanban task on any workflow failure |
-| ST-01 Dashboard | every 5 min | Credits / ships / contracts summary → Telegram |
-| ST-02 Contract Manager | every 5 min | Auto-accept new contracts; fulfill completed ones |
-| ST-03 Mining Controller | every 2 min | Drive mining ships through the extract cycle |
-| ST-04 Trading Engine | every 10 min | Scan markets, send top-margin trade hints → Telegram |
-| ST-05 Fleet Commander | every 2 min | Refuel ships below threshold and put docked ships into orbit |
-| ST-06 Notifier | webhook | Receive `{title, message, severity}` → Telegram with emoji |
-| ST-07 Hauler | every 30 sec | Multi-ship mine→deliver state machine (primary earner) |
-| ST-08 Ship Buyer | every 10 min | Auto-buy cheapest mining ship when budget allows |
+All fleet state lives in the Supabase Postgres schema **`st`** (see [`db/schema.sql`](db/schema.sql)). Each workflow is `trigger → Postgres read → one Code node (calls the SpaceTraders API) → Postgres write`. Agent tokens are injected per-row from the DB, so there are **no per-agent credentials**.
 
-## Project structure
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| **ST-BOOT** | webhook `/webhook/st-boot`, Sun 13:05 UTC cron, manual | Idempotent (re)registration. Reads the **persistent account token** from `st.secrets`, `POST /v2/register` for any callsign whose stored `reset_date` ≠ current, seeds `st.agents` + `st.ships`. |
+| **ST-LOOP** | every 30 s | The earner. Per-ship mine→haul→sell state machine: mine at the engineered asteroid, auto-discover which market buys each good (cached in `st.markets`), haul, sell, refuel, repeat. Self-heals on token-reset errors. |
+| **ST-WATCH** | every 5 min | Detects a reset (`GET /v2/` `resetDate` vs `st.meta`) and triggers ST-BOOT. Replaces the old ST-09 Reset Watcher. |
+| ST-06 Notifier / ST-00 Error Handler | webhook / on-error | Telegram alerts (reused from the old build). |
 
+### The reset story
+SpaceTraders wipes everything weekly. **ST-WATCH** notices the new `resetDate` within ~5 min → calls **ST-BOOT** → ST-BOOT re-registers every enabled callsign from the persistent account token and reseeds the DB → **ST-LOOP** resumes. Zero manual steps. (A Sun 13:05 UTC cron is a backstop, and any agent API call that returns a reset/subject error flags `needs_register` for self-heal.)
+
+## Credentials / secrets
+- **Persistent account token** (survives resets; `sub:"account-token"`) lives in `st.secrets`, key `account_token`. It is used **only** for `POST /v2/register`.
+- n8n Postgres credential: `SpaceShip Supabase DB` (`spaceshipdb01`) → `192.168.40.15:54322`.
+- Stale per-reset agent tokens are **not** kept in the repo (`tokens.txt`, `.token_*`, `.env` are gitignored/blanked).
+
+## Operating it
+```sql
+-- scale up: enable more callsigns (then ST-WATCH/ST-BOOT register them next reset)
+update st.agents set enabled = true where callsign in ('HERMES-CHARLIE','HERMES-DELTA');
+-- check earnings
+select callsign, credits, ship_count from st.agents where enabled;
+select symbol, mission_state, waypoint, cargo_units, last_action from st.ships;
 ```
-SpaceShipIO/
-├── workflows/          # n8n workflow JSON exports (import directly into n8n)
-│   ├── 01-dashboard.json
-│   ├── 02-contracts.json
-│   ├── 03-mining.json
-│   ├── 04-trading.json
-│   ├── 05-fleet.json
-│   └── 06-notifier.json
-├── scripts/            # Helper scripts
-├── docs/
-│   ├── getting-started.md    # Full setup walkthrough
-│   ├── registration-log.md   # Agent registration record
-│   └── smoke-test-log.md     # End-to-end test results
-├── .env                # Credentials — gitignored, never commit
-└── .gitignore
-```
+Re-apply schema: `docker exec -i supabase-db psql -U postgres -d postgres < db/schema.sql`
 
-## Quick start
-
-See [docs/getting-started.md](docs/getting-started.md) for the full setup walkthrough.
-
-```bash
-# 1. Copy and fill in credentials
-cp .env.example .env   # edit with your tokens
-
-# 2. Import all workflows into n8n (UI or API)
-
-# 3. Activate the game loop
-source .env
-for ID in JJGobcDaThtvKdOj l4FhC5LIhNxLpeHJ kG3Thml3Dku9DkYY pP6uLmDqtxgBrAXA Vb1VCWThIkn9nZZJ 6Bf5ZCnuBJEJUfYb; do
-  curl -sS -X POST "$N8N_BASE_URL/api/v1/workflows/$ID/activate" \
-    -H "X-N8N-API-KEY: $N8N_API_KEY" | python3 -c \
-    "import sys,json; d=json.load(sys.stdin); print(d.get('name'), 'active='+str(d.get('active')))"
-done
-```
-
-## Required credentials
-
-| Variable | Description |
-|----------|-------------|
-| `SPACETRADERS_AGENT_TOKEN` | JWT returned by `/register` — used for all game API calls |
-| `N8N_BASE_URL` | n8n instance URL, e.g. `http://localhost:5678` |
-| `N8N_API_KEY` | n8n API key (Settings → API) |
-| `N8N_ST_CRED_ID` | ID of the `httpHeaderAuth` credential in n8n |
-| `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | Chat or user ID that receives notifications |
-| `N8N_NOTIFIER_WEBHOOK` | Full URL of the ST-06 Notifier webhook |
-
-## Notifier webhook
-
-Other workflows and external scripts can send Telegram alerts via:
-
-```bash
-curl -sS -X POST "$N8N_NOTIFIER_WEBHOOK" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Alert","message":"Something happened","severity":"info"}'
-# severity: info | warn | error
-```
-
-## n8n Task Runner Timeout
-
-ST-07 Hauler's Mission Control Code node processes multiple ships in a single tick and can exceed the default 60s task timeout. Both timeout env vars must be set in `n8n/docker-compose.yml`:
-
-```yaml
-environment:
-  - N8N_RUNNERS_TASK_REQUEST_TIMEOUT=120   # HTTP request timeout
-  - N8N_RUNNERS_TASK_TIMEOUT=120            # Task execution timeout (default: 60s)
-```
-
-Restart n8n after changing: `docker compose up -d --force-recreate n8n`
+## Roadmap (not yet built)
+- **ST-CONTRACTS** — accept best contract, deliver matching cargo, fulfill, negotiate next (major income).
+- **ST-FLEET** — buy mining drones when flush, fleet-wide refuel/repair.
+- **ST-DASH** — periodic Telegram summary (credits / ships / contracts).
 
 MIT
